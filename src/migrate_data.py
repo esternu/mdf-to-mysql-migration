@@ -26,6 +26,8 @@ except ImportError:
     mysql = None          # type: ignore
     MYSQL_OK = False
 
+from transform import is_internal_table
+
 
 # ── Typ-Aliase ────────────────────────────────────────────────────────────────
 LogFn        = Callable[[str], None]
@@ -40,7 +42,11 @@ CHUNK_SIZE   = 5_000   # Zeilen pro Batch
 #  1) Tabellenliste aus SQL Server lesen
 # ════════════════════════════════════════════════════════════════════════════
 def get_table_list(session) -> List[TableEntry]:
-    """Gibt eine sortierte Liste aller Basis-Tabellen zurück."""
+    """Gibt eine sortierte Liste aller Basis-Tabellen zurück.
+
+    Interne Werkzeug-Tabellen (Name beginnt mit '__', #73) fehlen - sie
+    existieren in MySQL nicht.
+    """
     cur = session.cursor()
     cur.execute("""
         SELECT TABLE_SCHEMA, TABLE_NAME
@@ -48,7 +54,8 @@ def get_table_list(session) -> List[TableEntry]:
         WHERE  TABLE_TYPE = 'BASE TABLE'
         ORDER  BY TABLE_SCHEMA, TABLE_NAME
     """)
-    return [(row[0], row[1]) for row in cur.fetchall()]
+    return [(row[0], row[1]) for row in cur.fetchall()
+            if not is_internal_table(row[1])]
 
 
 # ════════════════════════════════════════════════════════════════════════════

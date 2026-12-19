@@ -7,6 +7,7 @@ Windows-GUI-Tool zum Migrieren von SQL Server `.mdf`-Datenbankdateien auf einen 
 **Schema**
 - `.mdf`-Datei per Dateidialog laden (via SQL Server LocalDB — das Original bleibt unverändert, das Tool arbeitet auf einer temporären Kopie)
 - Tabellen, Spalten, Primary Keys, Foreign Keys, Indexe (inkl. gefilterter UNIQUE-Indexe) und Views automatisch einlesen
+- Interne Werkzeug-Tabellen mit `__`-Präfix (z. B. `__RefactorLog` von sqlpackage, `__Migrate*`-Staging) werden ignoriert: kein Deploy, kein Diff, keine Datenübertragung, keine Audit-Trigger
 - SQL-Server-Datentypen nach MySQL konvertieren (`NVARCHAR`→`VARCHAR`, `BIT`→`TINYINT(1)`, `TINYINT`→`TINYINT UNSIGNED`, …)
 - T-SQL-Konstrukte in Views übersetzen (`STRING_AGG`→`GROUP_CONCAT`, `OUTER APPLY`→`LEFT JOIN`, `ISNULL`→`IFNULL`, String-Konkatenation `+`→`CONCAT()`, …)
 - Views topologisch sortieren (abhängige Views werden nach ihren Basis-Views erstellt)

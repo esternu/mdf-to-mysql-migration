@@ -16,7 +16,8 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from transform import (convert_type, mssql_name, render_index_ddl, fk_actions_sql,
-                       fk_col_list, convert_view_sql, EXCLUDED_VIEWS)
+                       fk_col_list, convert_view_sql, EXCLUDED_VIEWS,
+                       is_internal_table)
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -55,6 +56,11 @@ def read_mysql_schema(conn, db_name: str) -> Dict[str, Any]:
     """, (db_name,))
 
     for tname, cname, ctype, nullable, default, extra, pos in cur.fetchall():
+        # Interne Werkzeug-Tabellen (#73) gehoeren nicht zum Vergleich -
+        # sonst meldet der Diff eine schon vorhandene __RefactorLog als
+        # "entfernte Tabelle". PK/Index/FK-Schleifen pruefen die Mitgliedschaft.
+        if is_internal_table(tname):
+            continue
         if tname not in schema["tables"]:
             schema["tables"][tname] = {
                 "columns": {},

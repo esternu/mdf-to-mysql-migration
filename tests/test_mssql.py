@@ -334,3 +334,18 @@ class TestReadSchema:
         log_calls = []
         read_schema(session, log_calls.append)
         assert len(log_calls) > 0
+
+    def test_internal_tables_skipped(self, mocker):
+        # #73: __RefactorLog (sqlpackage) darf weder als Tabelle noch mit
+        # PK/Index im Schema landen - sonst erscheint sie in DDL, Dump,
+        # Schema-Diff und Audit-Triggern.
+        cols = [
+            ("dbo", "__RefactorLog", "OperationKey", 1, "NO", "uniqueidentifier",
+             None, None, None, None, 0, 0),
+            ("dbo", "TableCost", "Id", 1, "NO", "int", None, None, None, None, 1, 0),
+        ]
+        pks = [("dbo", "__RefactorLog", "OperationKey"), ("dbo", "TableCost", "Id")]
+        session = self._session(mocker, col_rows=cols, pk_rows=pks)
+        schema  = read_schema(session, lambda m: None)
+        assert list(schema["tables"]) == ["dbo.TableCost"]
+        assert schema["tables"]["dbo.TableCost"]["pk"] == ["Id"]

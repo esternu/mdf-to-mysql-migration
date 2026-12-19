@@ -13,6 +13,18 @@ from typing import Dict, List, Optional, Tuple
 # (audit_triggers.py, P4) ersetzt -> aus dem generierten DDL ausgeschlossen.
 EXCLUDED_VIEWS = {"viewauditchanges"}
 
+# Interne Hilfstabellen von Werkzeugen gehoeren nicht zum Anwendungsschema
+# (#73): __RefactorLog legt sqlpackage an, sobald ein SQL-Projekt eine
+# .refactorlog nutzt (CEP_Database seit #34); __Migrate* sind Staging-Tabellen
+# aus Pre-Deployment-Skripten. Sie werden weder gelesen, deployt, verglichen,
+# uebertragen noch mit Audit-Triggern versehen.
+INTERNAL_TABLE_PREFIX = "__"
+
+
+def is_internal_table(name: Optional[str]) -> bool:
+    """True fuer interne Werkzeug-Tabellen (Name beginnt mit '__')."""
+    return bool(name) and name.startswith(INTERNAL_TABLE_PREFIX)
+
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Typ-Konvertierung

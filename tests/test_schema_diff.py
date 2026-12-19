@@ -596,3 +596,37 @@ def test_format_summary_new_table():
     }
     summary = format_diff_summary(diff)
     assert "FreshTable" in summary
+
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  read_mysql_schema: interne Tabellen (#73)
+# ════════════════════════════════════════════════════════════════════════════
+def test_read_mysql_schema_skips_internal_tables(mocker):
+    # Eine schon in MySQL vorhandene __RefactorLog darf nicht im Ziel-Schema
+    # stehen - sonst meldet der Diff sie als "entfernte Tabelle".
+    from schema_diff import read_mysql_schema
+    cur = mocker.MagicMock()
+    cur.fetchall.side_effect = [
+        # Spalten
+        [("__RefactorLog", "OperationKey", "char(36)", "NO", None, "", 1),
+         ("TableCost", "Id", "int(11)", "NO", None, "auto_increment", 1)],
+        # PKs
+        [("__RefactorLog", "OperationKey"), ("TableCost", "Id")],
+        # Indexes
+        [("__RefactorLog", "IX_x", 0, "OperationKey", 1)],
+        # FKs
+        [],
+        # Views
+        [],
+    ]
+    conn = mocker.MagicMock()
+    conn.cursor.return_value = cur
+    schema = read_mysql_schema(conn, "Cockpit_Datenbank")
+    assert list(schema["tables"]) == ["TableCost"]
+    assert schema["tables"]["TableCost"]["pk"] == ["Id"]
+
+    src = {"tables": {"dbo.TableCost": {"schema": "dbo", "name": "TableCost",
+                                         "columns": [], "pk": ["Id"], "fk": []}}}
+    diff = diff_schemas(src, schema)
+    assert diff["removed_tables"] == []

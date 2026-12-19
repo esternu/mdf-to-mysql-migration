@@ -457,3 +457,13 @@ class TestMigrateAll:
         conn    = _MockMySQLConn()
         result  = migrate_all(session, conn, tables, _noop, stop_event=stop)
         assert result["cancelled"] is True
+
+
+class TestGetTableListInternal:
+    """#73: interne Werkzeug-Tabellen werden nicht uebertragen."""
+
+    def test_internal_tables_skipped(self):
+        rows    = [("dbo", "__MigratePlatingRate"), ("dbo", "__RefactorLog"),
+                   ("dbo", "TableCost")]
+        session = _MockSession(fetchall_results=[rows])
+        assert get_table_list(session) == [("dbo", "TableCost")]
