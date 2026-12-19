@@ -984,3 +984,19 @@ class TestGenerateMysqlDdl:
         ddl = generate_mysql_ddl(schema, "TestDB")
         assert "ViewAuditChanges" not in ddl
         assert "CREATE VIEW `V`" in ddl
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  is_internal_table (#73: __RefactorLog / __Migrate* ueberspringen)
+# ════════════════════════════════════════════════════════════════════════════
+class TestIsInternalTable:
+
+    @pytest.mark.parametrize("name", ["__RefactorLog", "__MigratePlatingRate", "__x"])
+    def test_double_underscore_prefix_is_internal(self, name):
+        from transform import is_internal_table
+        assert is_internal_table(name) is True
+
+    @pytest.mark.parametrize("name", ["TableCost", "_Single", "Table__Mid", "row_locks", "", None])
+    def test_other_names_are_not_internal(self, name):
+        from transform import is_internal_table
+        assert is_internal_table(name) is False

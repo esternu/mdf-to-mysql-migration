@@ -11,6 +11,8 @@ import re
 import subprocess as _subprocess
 from typing import Dict, List, Optional
 
+from transform import is_internal_table
+
 try:
     import pyodbc
     PYODBC_OK = True
@@ -276,6 +278,11 @@ def read_schema(session: MdfSession, log) -> dict:
     """)
     for row in cur.fetchall():
         tschema, tname, col, pos, nullable, dtype, maxlen, prec, scale, default, is_id, is_comp = row
+        # Interne Werkzeug-Tabellen (__RefactorLog, __Migrate*) ueberspringen
+        # (#73). PK/FK/Index-Schleifen unten pruefen "key in tables" und
+        # ignorieren sie damit automatisch.
+        if is_internal_table(tname):
+            continue
         key = f"{tschema}.{tname}"
         if key not in schema["tables"]:
             schema["tables"][key] = {
