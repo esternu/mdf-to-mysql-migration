@@ -761,6 +761,7 @@ class App(tk.Tk):
                             not diff_result["new_tables"]
                             and not diff_result["altered_tables"]
                             and not diff_result.get("changed_views")
+                            and not diff_result.get("audit_tables")
                         )
                         if no_changes:
                             self.log("✓ Schema ist bereits aktuell – kein Deploy nötig.")
@@ -803,10 +804,10 @@ class App(tk.Tk):
                                         f"Spalte '{old_name}' wurde entfernt, "
                                         f"'{new_name}' ist neu (beide Typ {mtype}).\n\n"
                                         f"Handelt es sich um eine Umbenennung?\n"
-                                        f"Falls ja, werden die bestehenden Werte automatisch "
-                                        f"übernommen und die alte Spalte gelöscht:\n"
-                                        f"UPDATE `{rtbl}` SET `{new_name}` = `{old_name}`;\n"
-                                        f"ALTER TABLE `{rtbl}` DROP COLUMN `{old_name}`;",
+                                        f"Falls ja, wird die Spalte samt ihren Werten "
+                                        f"umbenannt:\n"
+                                        f"ALTER TABLE `{rtbl}` CHANGE COLUMN "
+                                        f"`{old_name}` `{new_name}` {mtype};",
                                     ):
                                         confirmed_renames.setdefault(rtbl, []).append(
                                             (old_name, new_name)

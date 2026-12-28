@@ -408,17 +408,106 @@ def _convert_tsql_convert(sql: str, warnings: List[str]) -> str:
     return ''.join(result)
 
 
+# String-Literal, Zeilen- oder Blockkommentar: Klammern/Kommas darin zaehlen nicht
+_LITERAL_OR_COMMENT = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
 def _paren_close(sql: str, open_pos: int) -> int:
-    """Gibt den Index der schliessenden ')' zurück, die zu '(' an open_pos gehört."""
+    """Gibt den Index der schliessenden ')' zurück, die zu '(' an open_pos gehört.
+    Klammern in String-Literalen und Kommentaren werden ignoriert."""
     depth = 1
     i = open_pos + 1
     while i < len(sql) and depth > 0:
+        skip = _LITERAL_OR_COMMENT.match(sql, i)
+        if skip:
+            i = skip.end()
+            continue
         if sql[i] == '(':
             depth += 1
         elif sql[i] == ')':
             depth -= 1
         i += 1
     return i - 1
+
+
+def _strip_comments(sql: str) -> str:
+    """Entfernt SQL-Kommentare, String-Literale bleiben unveraendert."""
+    return _LITERAL_OR_COMMENT.sub(
+        lambda m: m.group(0) if m.group(0).startswith("'") else " ", sql)
+
+
+def _fix_dash_comments(sql: str) -> str:
+    """Macht T-SQL-Kommentare ``--text`` / ``--------`` MySQL-tauglich.
+
+    MySQL verlangt nach ``--`` ein Leerzeichen. Eine Trennlinie aus Strichen
+    gilt dort als Kette von Minuszeichen vor dem naechsten Ausdruck: Texte
+    werden still zu 0, bei ungerader Anzahl dreht sich das Vorzeichen (#75).
+    """
+    return re.sub(
+        r"'(?:[^']|'')*'|\[[^\]]*\]|/\*.*?\*/|--[^\n]*",
+        lambda m: re.sub(r'^--(?=\S)', '-- ', m.group(0)),
+        sql, flags=re.DOTALL,
+    )
+
+
+# CAST-Ziele, die MySQL/MariaDB ablehnt (TINYINT(1), VARCHAR …) oder anders
+# versteht (T-SQL FLOAT ist doppelt genau, MySQL FLOAT einfach genau).
+# DATETIME/DATE/TIME/DECIMAL/CHAR sind gueltig und behalten ihre Laenge.
+_CAST_TARGET = re.compile(
+    r'\bAS\s+(TINYINT|SMALLINT|BIGINT|INT|FLOAT|REAL|VARCHAR)\b'
+    r'\s*(\(\s*\d+\s*\))?\s*\)',
+    re.IGNORECASE,
+)
+
+
+def _normalize_cast_targets(sql: str) -> str:
+    """Bildet die Zieltypen von ``CAST(x AS typ)`` auf gueltige MySQL-Typen ab.
+
+    BIT ist hier bereits zu TINYINT(1) geworden - als Spaltentyp richtig,
+    als CAST-Ziel ein Syntaxfehler (1064, #75).
+    """
+    def _repl(m: re.Match) -> str:
+        mapped = _CAST_TYPE_MAP[m.group(1).upper()]
+        length = "" if mapped in _CAST_NO_LENGTH else (m.group(2) or "")
+        return f"AS {mapped}{length})"
+    return _CAST_TARGET.sub(_repl, sql)
+
+
+def _convert_values_tables(sql: str, warnings: List[str]) -> str:
+    """``(VALUES (…), (…)) AS k (`a`, `b`)`` → ``(SELECT … UNION ALL SELECT …) AS k``.
+
+    MariaDB kennt keine Spaltenliste hinter dem Alias einer abgeleiteten
+    Tabelle (1064, #75). Die Spaltennamen wandern in das erste SELECT.
+    """
+    result: List[str] = []
+    pos = 0
+    for m in re.finditer(r'\(\s*VALUES\b', sql, re.IGNORECASE):
+        if m.start() < pos:
+            continue
+        close_pos = _paren_close(sql, m.start())
+        alias_m = re.match(r'\s*(?:AS\s+)?(`[^`]+`|\w+)\s*\(([^()]*)\)',
+                           sql[close_pos + 1:], re.IGNORECASE)
+        body = _strip_comments(sql[m.end():close_pos])
+        rows = [r.strip() for r in _split_top_level_commas(body)]
+        cols = [c.strip() for c in alias_m.group(2).split(",")] if alias_m else []
+        values = [
+            [v.strip() for v in _split_top_level_commas(r[1:-1])]
+            for r in rows if r.startswith("(") and r.endswith(")")
+        ]
+        if not cols or len(values) != len(rows) or any(len(v) != len(cols) for v in values):
+            warnings.append(
+                "VALUES-Tabelle konnte nicht zu SELECT … UNION ALL umgebaut "
+                "werden - manuell pruefen"
+            )
+            continue
+        selects = ["SELECT " + ", ".join(f"{v} AS {c}" for v, c in zip(values[0], cols))]
+        selects += ["SELECT " + ", ".join(v) for v in values[1:]]
+        result.append(sql[pos:m.start()])
+        result.append("(\n    " + "\n    UNION ALL ".join(selects)
+                      + f"\n) AS {alias_m.group(1)}")
+        pos = close_pos + 1 + alias_m.end()
+    result.append(sql[pos:])
+    return "".join(result)
 
 
 def _convert_apply_to_join(sql: str, warnings: Optional[List[str]] = None) -> str:
@@ -518,7 +607,7 @@ def convert_view_sql(tsql: str) -> tuple:
     warnings ist eine Liste von Strings für Konstrukte die manuell
     nachbearbeitet werden müssen.
     """
-    sql = tsql.strip()
+    sql = _fix_dash_comments(tsql.strip())
     warnings: List[str] = []
 
     # ── CREATE VIEW Header entfernen ──────────────────────────────────────
@@ -576,6 +665,8 @@ def convert_view_sql(tsql: str) -> tuple:
 
     # T-SQL CONVERT(typ, expr) → CAST(expr AS typ)  (vertauschte Argumente!)
     sql = _convert_tsql_convert(sql, warnings)
+    sql = _normalize_cast_targets(sql)
+    sql = _convert_values_tables(sql, warnings)
 
     # WITH (NOLOCK) entfernen
     sql = re.sub(r'\bWITH\s*\(\s*NOLOCK\s*\)', '', sql, flags=re.IGNORECASE)

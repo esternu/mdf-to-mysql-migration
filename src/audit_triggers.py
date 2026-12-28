@@ -23,6 +23,9 @@ fertiges SQL-Skript aus dem gelesenen Schema-Dict:
 
 Das Skript verwendet `DELIMITER $$` (mysql-CLI-Syntax) und ist fuer die
 manuelle Ausfuehrung gedacht (P4: "nicht uebersetzbar, hand-geschrieben").
+
+Der Schema-Diff nutzt audit_trigger_ddl(), um vorhandene Trigger einer
+geaenderten Tabelle zu erneuern (#75).
 """
 from typing import Iterable, Optional
 
@@ -154,6 +157,23 @@ def _update_trigger(tname: str, columns: list, pk: list, has_editor: bool) -> st
     return "\n".join(lines)
 
 
+def audit_trigger_names(tname: str) -> list:
+    """Namen der drei Audit-Trigger einer Tabelle."""
+    return [f"trg_{tname}_Audit_{action}" for action in ("Insert", "Update", "Delete")]
+
+
+def audit_trigger_ddl(tinfo: dict) -> str:
+    """DROP + CREATE der drei Audit-Trigger einer Tabelle (Trennzeichen $$)."""
+    tname      = tinfo["name"]
+    columns    = tinfo["columns"]
+    has_editor = _has_editor(columns)
+    return "\n\n".join([
+        _insert_trigger(tname, columns, has_editor),
+        _update_trigger(tname, columns, tinfo.get("pk") or [], has_editor),
+        _delete_trigger(tname, columns, has_editor),
+    ])
+
+
 def generate_audit_triggers(schema: dict, exclude_tables: Optional[Iterable[str]] = None) -> str:
     """Erzeugt ein SQL-Skript mit TableAuditLog + Audit-Triggern für alle
     Tabellen des Schema-Dicts (ausser den ausgeschlossenen).
@@ -179,16 +199,8 @@ def generate_audit_triggers(schema: dict, exclude_tables: Optional[Iterable[str]
         tname = tinfo["name"]
         if tname.lower() in excluded:
             continue
-        columns    = tinfo["columns"]
-        pk         = tinfo.get("pk") or []
-        has_editor = _has_editor(columns)
-
         lines.append(f"-- Tabelle: {tname}")
-        lines.append(_insert_trigger(tname, columns, has_editor))
-        lines.append("")
-        lines.append(_update_trigger(tname, columns, pk, has_editor))
-        lines.append("")
-        lines.append(_delete_trigger(tname, columns, has_editor))
+        lines.append(audit_trigger_ddl(tinfo))
         lines.append("")
 
     lines.append("DELIMITER ;")

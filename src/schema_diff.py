@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from audit_triggers import audit_trigger_ddl, audit_trigger_names
 from transform import (convert_type, mssql_name, render_index_ddl, fk_actions_sql,
                        fk_col_list, convert_view_sql, EXCLUDED_VIEWS,
                        is_internal_table)
@@ -161,6 +162,16 @@ def read_mysql_schema(conn, db_name: str) -> Dict[str, Any]:
     for vname, cname in cur.fetchall():
         schema["views"].setdefault(vname, {"columns": []})["columns"].append(cname)
 
+    # ── Audit-Trigger (muessen Spaltenaenderungen folgen, #75) ────────────
+    cur.execute("""
+        SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_STATEMENT
+        FROM   INFORMATION_SCHEMA.TRIGGERS
+        WHERE  TRIGGER_SCHEMA = %s
+    """, (db_name,))
+    for tname, trigger, body in cur.fetchall():
+        if tname in schema["tables"] and trigger in audit_trigger_names(tname):
+            schema["tables"][tname].setdefault("audit_triggers", {})[trigger] = body
+
     cur.close()
     return schema
 
@@ -217,6 +228,25 @@ def _normalize_fk_action(action: Optional[str]) -> str:
 #  Schemas vergleichen
 # ════════════════════════════════════════════════════════════════════════════
 
+def _audit_triggers_outdated(tgt: dict, changes: dict) -> bool:
+    """True, wenn die vorhandenen Audit-Trigger einer Tabelle neu erzeugt
+    werden muessen: Spalten kommen hinzu bzw. werden umbenannt, oder ein
+    Trigger verweist auf eine Spalte, die es nicht mehr gibt. Letzteres laesst
+    jeden Schreibzugriff auf die Tabelle mit 1054 scheitern (#75)."""
+    triggers = tgt.get("audit_triggers") or {}
+    if not triggers:
+        return False
+    if changes["new_columns"]:
+        return True
+    existing = {c.lower() for c in tgt["columns"]}
+    used = {
+        c.lower()
+        for body in triggers.values()
+        for c in re.findall(r"\b(?:OLD|NEW)\.`([^`]+)`", body)
+    }
+    return not used <= existing
+
+
 def diff_schemas(source: dict, target_mysql: dict) -> dict:
     """Vergleicht MDF-Schema (source) mit bestehendem MySQL-Schema (target_mysql).
 
@@ -240,6 +270,7 @@ def diff_schemas(source: dict, target_mysql: dict) -> dict:
       },
       "removed_tables":  [name, ...],             # nur Warnung, kein Auto-Drop
       "removed_columns": {table: [col, ...]},     # nur Warnung
+      "audit_tables":    [tinfo, ...],            # Audit-Trigger neu erzeugen
       "warnings":        [str, ...],
     }
     """
@@ -249,6 +280,7 @@ def diff_schemas(source: dict, target_mysql: dict) -> dict:
         "removed_tables": [],
         "removed_columns": {},
         "changed_views":  [],   # neue/geänderte Views -> DROP+CREATE im Diff
+        "audit_tables":   [],   # Tabellen, deren Audit-Trigger neu erzeugt werden
         "warnings":       [],
     }
 
@@ -359,6 +391,8 @@ def diff_schemas(source: dict, target_mysql: dict) -> dict:
 
         if any(changes.values()):
             diff["altered_tables"][tbl_name] = changes
+        if _audit_triggers_outdated(tgt, changes):
+            diff["audit_tables"].append(tinfo)
 
     # ── Views: IMMER neu erstellen (datenlos → unkritisch) ────────────────
     # Ein Spalten-SIGNATUR-Vergleich (Namen/Reihenfolge) ist fuer Views zu
@@ -472,6 +506,18 @@ def detect_rename_candidates(
 #  DDL aus Diff generieren
 # ════════════════════════════════════════════════════════════════════════════
 
+def _column_ddl(col: dict) -> str:
+    """Spaltendefinition `Name` TYP [NOT NULL] [AUTO_INCREMENT] [DEFAULT …]."""
+    from transform import convert_default
+
+    mysql_type = convert_type(col["type"], col["max_len"], col["precision"], col["scale"])
+    null_str   = "" if col["nullable"] else " NOT NULL"
+    auto_str   = " AUTO_INCREMENT" if col["identity"] else ""
+    default    = convert_default(col["default"], mysql_type) if not col["identity"] else None
+    def_str    = f" DEFAULT {default}" if default else ""
+    return f"{mssql_name(col['name'])} {mysql_type}{null_str}{auto_str}{def_str}"
+
+
 def generate_diff_ddl(
     diff: dict,
     source_schema: dict,
@@ -481,15 +527,16 @@ def generate_diff_ddl(
     """Erzeugt inkrementelles DDL aus einem diff_schemas()-Ergebnis.
 
     `rename_pairs` (von detect_rename_candidates(), nach User-Bestätigung):
-    {table_name: [(alter_name, neuer_name), ...]}. Für jedes Paar wird nach
-    dem ADD COLUMN ein `UPDATE ... SET neu = alt;` ergänzt, damit die
-    bestehenden Werte in die umbenannte Spalte übernommen werden.
+    {table_name: [(alter_name, neuer_name), ...]}. Jedes Paar wird zu EINEM
+    `CHANGE COLUMN`: entweder ist die Spalte samt Werten umbenannt oder alles
+    bleibt beim Alten. Das frühere ADD + UPDATE + DROP löschte die alte Spalte
+    auch dann, wenn das Kopieren fehlgeschlagen war (#75).
 
     Returns
     -------
     (ddl_string, warnings_list)
     """
-    from transform import convert_default, generate_mysql_ddl, _topo_sort_views
+    from transform import _topo_sort_views
 
     rename_pairs = rename_pairs or {}
     lines: List[str] = [
@@ -508,14 +555,7 @@ def generate_diff_ddl(
         tname   = tinfo["name"]
         col_defs = []
         for c in tinfo["columns"]:
-            mysql_type = convert_type(c["type"], c["max_len"], c["precision"], c["scale"])
-            null_str   = "" if c["nullable"] else " NOT NULL"
-            auto_str   = " AUTO_INCREMENT" if c["identity"] else ""
-            default    = convert_default(c["default"], mysql_type) if not c["identity"] else None
-            def_str    = f" DEFAULT {default}" if default else ""
-            col_defs.append(
-                f"  {mssql_name(c['name'])} {mysql_type}{null_str}{auto_str}{def_str}"
-            )
+            col_defs.append(f"  {_column_ddl(c)}")
         if tinfo.get("pk"):
             pk_cols = ", ".join(mssql_name(p) for p in tinfo["pk"])
             col_defs.append(f"  PRIMARY KEY ({pk_cols})")
@@ -544,35 +584,30 @@ def generate_diff_ddl(
             )
         lines.append("")
 
+    # ── Audit-Trigger geänderter Tabellen entfernen (unten neu erzeugt) ───
+    audit_tables = diff.get("audit_tables", [])
+    if audit_tables:
+        lines.append("-- Audit-Trigger vor den Spaltenänderungen entfernen")
+        for tinfo in audit_tables:
+            for trigger in audit_trigger_names(tinfo["name"]):
+                lines.append(f"DROP TRIGGER IF EXISTS {mssql_name(trigger)};")
+        lines.append("")
+
     # ── Bestehende Tabellen ändern ────────────────────────────────────────
     for tbl_name, changes in diff["altered_tables"].items():
 
-        # Neue Spalten
+        # Neue und umbenannte (User-bestätigt) Spalten
+        old_names = {new: old for old, new in rename_pairs.get(tbl_name, [])}
         for col in changes["new_columns"]:
-            mysql_type = convert_type(col["type"], col["max_len"], col["precision"], col["scale"])
-            null_str   = "" if col["nullable"] else " NOT NULL"
-            auto_str   = " AUTO_INCREMENT" if col["identity"] else ""
-            default    = convert_default(col["default"], mysql_type) if not col["identity"] else None
-            def_str    = f" DEFAULT {default}" if default else ""
-            lines.append(
-                f"ALTER TABLE {mssql_name(tbl_name)} "
-                f"ADD COLUMN {mssql_name(col['name'])} "
-                f"{mysql_type}{null_str}{auto_str}{def_str};"
-            )
-
-        # Umbenennungen (User-bestätigt): Werte übernehmen, alte Spalte löschen
-        for old_name, new_name in rename_pairs.get(tbl_name, []):
-            lines.append(
-                f"-- Umbenennung übernommen: {tbl_name}.{old_name} → {new_name}"
-            )
-            lines.append(
-                f"UPDATE {mssql_name(tbl_name)} "
-                f"SET {mssql_name(new_name)} = {mssql_name(old_name)};"
-            )
-            lines.append(
-                f"ALTER TABLE {mssql_name(tbl_name)} "
-                f"DROP COLUMN {mssql_name(old_name)};"
-            )
+            old_name = old_names.get(col["name"])
+            if old_name is None:
+                action = f"ADD COLUMN {_column_ddl(col)}"
+            else:
+                lines.append(
+                    f"-- Umbenennung übernommen: {tbl_name}.{old_name} → {col['name']}"
+                )
+                action = f"CHANGE COLUMN {mssql_name(old_name)} {_column_ddl(col)}"
+            lines.append(f"ALTER TABLE {mssql_name(tbl_name)} {action};")
 
         # Geänderte Spaltentypen
         for col_name, old_type, new_type in changes["modified_columns"]:
@@ -626,6 +661,14 @@ def generate_diff_ddl(
     lines.append("")
     lines.append("SET FOREIGN_KEY_CHECKS = 1;")
 
+    if audit_tables:
+        lines.append("")
+        lines.append("-- Audit-Trigger mit den aktuellen Spalten neu erzeugen")
+        lines.append("DELIMITER $$")
+        for tinfo in audit_tables:
+            lines.append(audit_trigger_ddl(tinfo))
+        lines.append("DELIMITER ;")
+
     # ── Views neu erstellen (datenlos → unkritisch) ───────────────────────
     # Sobald EINE View sich aendert, koennen ABHAENGIGE Views brechen, die
     # eine umbenannte Spalte der geaenderten View referenzieren - auch wenn
@@ -652,7 +695,7 @@ def generate_diff_ddl(
             lines.append(vdef + ";")
 
     # Warnung für entfernte Elemente am Ende (umbenannte Spalten ausgenommen,
-    # die wurden oben bereits per DROP COLUMN entfernt)
+    # die gibt es nach dem CHANGE COLUMN nicht mehr)
     renamed_old_cols = {
         (tbl.lower(), old_name.lower())
         for tbl, pairs in rename_pairs.items()
@@ -739,6 +782,12 @@ def format_diff_summary(diff: dict) -> str:
                         f"    ~ FK {fk['name']} ON {tname}: "
                         f"Regel → ON DELETE {_normalize_fk_action(fk.get('on_delete'))}  ⚠"
                     )
+
+    if diff.get("audit_tables"):
+        lines.append(f"  Audit-Trigger ({len(diff['audit_tables'])} Tabellen) – "
+                     f"werden an die Spalten angepasst:")
+        for t in diff["audit_tables"]:
+            lines.append(f"    ~ {t['name']}")
 
     if diff.get("changed_views"):
         lines.append(f"  Views ({len(diff['changed_views'])}) – werden neu erstellt "

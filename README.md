@@ -16,7 +16,7 @@ Windows-GUI-Tool zum Migrieren von SQL Server `.mdf`-Datenbankdateien auf einen 
 **Deployment**
 - **Vollständig:** `DROP TABLE` + `CREATE TABLE` (Erstmigration)
 - **Schema-Diff (inkrementell):** vergleicht MDF-Schema mit dem Live-MySQL-Schema und erzeugt nur die nötigen `ALTER TABLE`/`CREATE`-Anweisungen — bestehende Daten bleiben erhalten. Geänderte/neue **Views** (z. B. umbenannte View-Spalten) werden per `DROP VIEW`+`CREATE VIEW` mitsynchronisiert (Spaltensignatur-Vergleich; datenlos, daher unkritisch)
-- **Umbenennungs-Erkennung:** entfernte + neue Spalte mit gleichem Typ wird als mögliche Umbenennung erkannt; nach Bestätigung werden die Werte kopiert und die alte Spalte entfernt
+- **Umbenennungs-Erkennung:** entfernte + neue Spalte mit gleichem Typ wird als mögliche Umbenennung erkannt; nach Bestätigung wird die Spalte samt Werten in einer Anweisung umbenannt (`CHANGE COLUMN`)
 - **Dry-Run:** zeigt Diff und Datenumfang an, ohne etwas auszuführen
 
 **Daten**
@@ -50,7 +50,7 @@ Windows-GUI-Tool zum Migrieren von SQL Server `.mdf`-Datenbankdateien auf einen 
 5. **DDL generieren** → Vorschau im Tab 3 prüfen
 6. **Auf MySQL deployen** — beim ersten Mal ohne Haken „Schema-Diff", danach inkrementell
 
-Die Datei `audit_triggers_<db>.sql` enthält `DELIMITER`-Syntax und muss **manuell** per mysql-CLI eingespielt werden (nicht über den Deploy-Button).
+Die Datei `audit_triggers_<db>.sql` enthält `DELIMITER`-Syntax und muss **manuell** per mysql-CLI eingespielt werden (nicht über den Deploy-Button). Sind die Trigger einmal vorhanden, erneuert sie der inkrementelle Deploy bei Spaltenänderungen selbst.
 
 ## Headless-Betrieb
 

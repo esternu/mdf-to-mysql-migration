@@ -74,3 +74,19 @@ def test_escaped_quote_in_string():
     result = _split_statements(ddl)
     assert len(result) == 2
     assert "it''s fine; really" in result[0]
+
+
+def test_delimiter_keeps_trigger_body_together():
+    """DELIMITER wechselt wie im mysql-CLI das Trennzeichen (#75)."""
+    ddl = (
+        "SELECT 1;\n"
+        "DELIMITER $$\n"
+        "CREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW\n"
+        "BEGIN\n  SET @a = 1;\n  SET @b = 2;\nEND$$\n"
+        "DELIMITER ;\n"
+        "SELECT 2;"
+    )
+    result = _split_statements(ddl)
+    assert len(result) == 3
+    assert result[1].startswith("CREATE TRIGGER") and result[1].endswith("END")
+    assert result[2] == "SELECT 2"

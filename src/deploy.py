@@ -2,6 +2,7 @@
 MySQL Deployment.
 Verbindet mit dem Synology-MySQL-Server und führt das generierte DDL aus.
 """
+import re
 from typing import Callable, List, Optional
 
 try:
@@ -12,16 +13,23 @@ except ImportError:
     MYSQL_OK = False
 
 
+_DELIMITER_LINE = re.compile(r'[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(?:\r?\n|$)', re.IGNORECASE)
+
+
 def _split_statements(ddl: str) -> List[str]:
     """Zerlegt DDL in Einzelanweisungen.
 
     Semikolons innerhalb von -- Kommentaren oder String-Literalen ('...') werden
     als Trennzeichen ignoriert.  Einfache ddl.split(';') würde sonst
     Kommentare wie  -- decimal(18,x) waere ungueltig;  fälschlich aufteilen.
+
+    `DELIMITER xx`-Zeilen wechseln wie im mysql-CLI das Trennzeichen, damit
+    Trigger-Bodys (BEGIN … ; … END) eine einzige Anweisung bleiben.
     """
     statements: List[str] = []
     buf: List[str] = []
     in_string = False
+    delimiter = ";"
     i = 0
     n = len(ddl)
 
@@ -40,6 +48,13 @@ def _split_statements(ddl: str) -> List[str]:
                     in_string = False
             i += 1
             continue
+
+        if i == 0 or ddl[i - 1] == '\n':
+            m = _DELIMITER_LINE.match(ddl, i)
+            if m:
+                delimiter = m.group(1)
+                i = m.end()
+                continue
 
         if c == "'":
             in_string = True
@@ -65,12 +80,12 @@ def _split_statements(ddl: str) -> List[str]:
             i = end + 2
             continue
 
-        if c == ';':
+        if ddl.startswith(delimiter, i):
             stmt = ''.join(buf).strip()
             if stmt:
                 statements.append(stmt)
             buf = []
-            i += 1
+            i += len(delimiter)
             continue
 
         buf.append(c)
