@@ -416,8 +416,50 @@ class TestConvertViewSql:
         assert "money" not in result
 
     def test_bit_replaced(self):
+        # TINYINT(1) ist als CAST-Ziel ein Syntaxfehler (#75)
         result, _ = convert_view_sql("SELECT CAST(x AS bit)")
-        assert "TINYINT(1)" in result
+        assert result == "SELECT CAST(x AS UNSIGNED)"
+
+    @pytest.mark.parametrize("tsql, mysql", [
+        ("CAST(CASE WHEN COUNT(a) = COUNT(*) THEN 1 ELSE 0 END AS BIT)",
+         "CAST(CASE WHEN COUNT(a) = COUNT(*) THEN 1 ELSE 0 END AS UNSIGNED)"),
+        ("CAST(x AS INT)",            "CAST(x AS SIGNED)"),
+        ("CAST(x AS FLOAT)",          "CAST(x AS DOUBLE)"),
+        ("CAST(x AS VARCHAR(20))",    "CAST(x AS CHAR(20))"),
+        ("CAST(x AS decimal(28,14))", "CAST(x AS decimal(28,14))"),
+        ("CAST(x AS MONEY)",          "CAST(x AS DECIMAL(19,4))"),
+    ])
+    def test_cast_targets(self, tsql, mysql):
+        assert convert_view_sql(f"SELECT {tsql} AS c FROM t")[0] == f"SELECT {mysql} AS c FROM t"
+
+    def test_dash_line_stays_a_comment(self):
+        # MySQL liest "----" ohne Leerzeichen als Minuszeichen: der Text
+        # dahinter wurde still zu 0 (Article Names in ViewSurface, #75)
+        sql, _ = convert_view_sql(
+            "SELECT\n--------\nx AS a, --Text\n'--b' AS c, [d--e] FROM t")
+        assert "\n-- ------\n" in sql
+        assert "-- Text" in sql
+        assert "'--b'" in sql and "`d--e`" in sql
+
+    def test_values_table_becomes_union_all(self):
+        # ViewAuditKeys-Fall (#75), inkl. Kommentar mit Komma, Klammer, Apostroph
+        sql, warns = convert_view_sql(
+            "SELECT k.[TableName], k.[Ordinal]\n"
+            "FROM (VALUES\n"
+            "    (N'A, (x)', 1),   -- geloescht (#51), 'alt'\n"
+            "    (N'It''s', 2)\n"
+            ") AS k ([TableName], [Ordinal]);"
+        )
+        assert "VALUES" not in sql
+        assert "SELECT N'A, (x)' AS `TableName`, 1 AS `Ordinal`" in sql
+        assert "UNION ALL SELECT N'It''s', 2" in sql
+        assert sql.rstrip(" ;").endswith(") AS k")
+        assert warns == []
+
+    def test_values_table_with_wrong_column_count_warns(self):
+        sql, warns = convert_view_sql("SELECT a FROM (VALUES (1, 2)) AS k (a)")
+        assert "VALUES" in sql
+        assert any("VALUES" in w for w in warns)
 
     # Funktionen
     def test_getdate_to_now(self):

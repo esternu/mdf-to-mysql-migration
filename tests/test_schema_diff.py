@@ -522,7 +522,7 @@ def test_ambiguous_candidates_dropped_without_neighbor_match():
     assert candidates == {}
 
 
-def test_generate_diff_ddl_emits_update_for_confirmed_rename():
+def test_generate_diff_ddl_renames_confirmed_column_atomically():
     src = {"tables": {"t1": _src_table("TableSolution", [
         _src_col("Id", "int", pos=1),
         _src_col("Bath Surface", "float", pos=2),
@@ -534,15 +534,13 @@ def test_generate_diff_ddl_emits_update_for_confirmed_rename():
     diff = diff_schemas(src, tgt)
     rename_pairs = {"TableSolution": [("surface", "Bath Surface")]}
     ddl, _ = generate_diff_ddl(diff, src, "testdb", rename_pairs)
-    assert "ADD COLUMN `Bath Surface`" in ddl
-    assert "UPDATE `TableSolution` SET `Bath Surface` = `surface`;" in ddl
-    assert "DROP COLUMN `surface`;" in ddl
-    # Reihenfolge: erst Spalte anlegen, dann Werte kopieren, dann alte loeschen
-    assert (
-        ddl.index("ADD COLUMN `Bath Surface`")
-        < ddl.index("UPDATE `TableSolution`")
-        < ddl.index("DROP COLUMN `surface`")
-    )
+    # Eine Anweisung statt ADD + UPDATE + DROP: schlug das UPDATE fehl, ging
+    # die alte Spalte trotzdem verloren (#75)
+    assert ("ALTER TABLE `TableSolution` CHANGE COLUMN `surface` "
+            "`Bath Surface` DOUBLE;") in ddl
+    assert "ADD COLUMN" not in ddl
+    assert "UPDATE" not in ddl
+    assert "DROP COLUMN" not in ddl
     # Umbenannte Spalte taucht nicht mehr in der "nicht geloescht"-Warnung auf
     assert "Spalte:  TableSolution.surface" not in ddl
 
@@ -562,7 +560,7 @@ def test_generate_diff_ddl_unrenamed_removed_column_still_warned():
     diff = diff_schemas(src, tgt)
     rename_pairs = {"TableSolution": [("surface", "Bath Surface")]}
     ddl, _ = generate_diff_ddl(diff, src, "testdb", rename_pairs)
-    assert "DROP COLUMN `surface`;" in ddl
+    assert "CHANGE COLUMN `surface`" in ddl
     assert "Spalte:  TableSolution.Unrelated" in ddl
 
 
@@ -619,14 +617,80 @@ def test_read_mysql_schema_skips_internal_tables(mocker):
         [],
         # Views
         [],
+        # Audit-Trigger
+        [("__RefactorLog", "trg___RefactorLog_Audit_Insert", "x"),
+         ("TableCost", "trg_TableCost_Audit_Insert", "BEGIN END"),
+         ("TableCost", "trg_eigener", "BEGIN END")],
     ]
     conn = mocker.MagicMock()
     conn.cursor.return_value = cur
     schema = read_mysql_schema(conn, "Cockpit_Datenbank")
     assert list(schema["tables"]) == ["TableCost"]
     assert schema["tables"]["TableCost"]["pk"] == ["Id"]
+    # nur die vom Tool erzeugten Trigger, eigene bleiben unberuehrt
+    assert schema["tables"]["TableCost"]["audit_triggers"] == {
+        "trg_TableCost_Audit_Insert": "BEGIN END"}
 
     src = {"tables": {"dbo.TableCost": {"schema": "dbo", "name": "TableCost",
                                          "columns": [], "pk": ["Id"], "fk": []}}}
     diff = diff_schemas(src, schema)
     assert diff["removed_tables"] == []
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Audit-Trigger folgen Spaltenaenderungen (#75)
+# ════════════════════════════════════════════════════════════════════════════
+def _audit_case(src_cols, tgt_cols, trigger_body):
+    src = {"tables": {"t1": _src_table("TableCost", [
+        _src_col("Id", "int", nullable=False),
+        *(_src_col(c, "money") for c in src_cols),
+    ], pk=["Id"])}}
+    table = _mysql_table("TableCost", [
+        _mysql_col("Id", "INT"),
+        *(_mysql_col(c, "DECIMAL(19,4)") for c in tgt_cols),
+    ])
+    if trigger_body:
+        table["audit_triggers"] = {"trg_TableCost_Audit_Update": trigger_body}
+    return src, {"tables": {"TableCost": table}}
+
+
+def test_audit_triggers_replaced_around_rename():
+    src, tgt = _audit_case(["Cost Factor"], ["Costs Factor"], "OLD.`Costs Factor`")
+    diff = diff_schemas(src, tgt)
+    ddl, _ = generate_diff_ddl(diff, src, "db", {"TableCost": [("Costs Factor", "Cost Factor")]})
+    drop   = ddl.index("DROP TRIGGER IF EXISTS `trg_TableCost_Audit_Update`;")
+    change = ddl.index("CHANGE COLUMN `Costs Factor` `Cost Factor`")
+    create = ddl.index("CREATE TRIGGER `trg_TableCost_Audit_Update`")
+    assert drop < change < create
+    assert "`Costs Factor`" not in ddl[create:]
+    assert "Audit-Trigger" in format_diff_summary(diff)
+
+
+def test_stale_audit_trigger_repaired_without_column_change():
+    # Zustand nach dem Fehler aus #75: Spalten stimmen, Trigger ist veraltet
+    src, tgt = _audit_case(["Cost Factor"], ["Cost Factor"], "NEW.`Costs Factor`")
+    diff = diff_schemas(src, tgt)
+    assert diff["altered_tables"] == {}
+    assert [t["name"] for t in diff["audit_tables"]] == ["TableCost"]
+
+
+def test_current_audit_triggers_left_alone():
+    src, tgt = _audit_case(["Cost Factor"], ["Cost Factor"], "NEW.`Cost Factor`")
+    diff = diff_schemas(src, tgt)
+    assert diff["audit_tables"] == []
+    assert "TRIGGER" not in generate_diff_ddl(diff, src, "db")[0]
+
+
+def test_no_audit_triggers_created_where_none_exist():
+    src, tgt = _audit_case(["Cost Factor"], [], None)
+    diff = diff_schemas(src, tgt)
+    assert "TRIGGER" not in generate_diff_ddl(diff, src, "db")[0]
+
+
+def test_audit_trigger_ddl_splits_into_whole_statements():
+    from deploy import _split_statements
+    src, tgt = _audit_case(["Cost Factor"], ["Costs Factor"], "OLD.`Costs Factor`")
+    ddl, _ = generate_diff_ddl(diff_schemas(src, tgt), src, "db")
+    creates = [s for s in _split_statements(ddl) if "CREATE TRIGGER" in s]
+    assert len(creates) == 3
+    assert all(s.endswith("END") for s in creates)
